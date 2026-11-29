@@ -34,6 +34,11 @@ every project (net10.0, nullable, implicit usings, warnings as errors) are in
   JSON that cannot be read gets ASP.NET's own 400, with the JSON path as key (`$.widthMm`) and a
   generic message. Numbers must be JSON numbers (strict number handling); unknown fields are
   ignored.
+- The errors of an entry of a list in the body have the index of the entry in their key:
+  `list[index].field` (`containers[1].xMm`). Domain writes `Containers[1].XMm` and the key is
+  converted to camelCase piece by piece (split by `.`).
+- Compare lengths that come from the client with a subtraction (`x <= width - footprint`), never
+  by adding them (`x + footprint <= width`): the sum of two ints can overflow.
 - Status codes: 200 when reading and for PUT (with the saved resource), 201 with `Location` for
   POST, 204 with no body for DELETE, 400 for validation, 404 for an id that does not exist or
   belongs to another household, 415 for a body that is not JSON. A `DbUpdateConcurrencyException`
@@ -62,7 +67,11 @@ every project (net10.0, nullable, implicit usings, warnings as errors) are in
   `SorterHomeDbContext.HouseholdFilter` on rooms, containers and items. Never use
   `IgnoreQueryFilters()` without saying so.
 - The `position` of a new item is max + 1 per container; two concurrent inserts can collide on
-  the unique index: handle it in 5.4 (retry or 409).
+  the unique index: handle it in 5.4b (retry or 409).
+- Every write that depends on the size of a room or on its containers (POST and PUT of a
+  container, the layout, PUT of a room) locks the room row first (`LockRoomAsync` or
+  `LockRoomOfContainerAsync` in `Infrastructure/Rooms/RoomLocks.cs`), inside a transaction
+  (`BeginTransactionAsync`), and commits after `SaveChangesAsync`.
 
 ## Migrations
 - Create them with the local tool, from `backend/` (`dotnet tool restore` installs it):
@@ -96,5 +105,11 @@ every project (net10.0, nullable, implicit usings, warnings as errors) are in
   database per test class. Docker Desktop must be running; the tests fail if it is not.
 - One test class per endpoint, in the folder of its feature (`Rooms/GetRoomsTests.cs`, ...).
   `SorterHomeApiFactory.ForHousehold(id)` gives a test its own household, so a list is exact.
-- Domain rules get plain unit tests, with no database and no API (`Rooms/RoomTests.cs`).
+- Domain rules get plain unit tests, with no database and no API (`Rooms/RoomTests.cs`,
+  `Containers/ContainerTests.cs`).
+- The helpers of a feature live next to its tests (`Rooms/RoomsApi.cs`, `Containers/ContainersApi.cs`);
+  `Api/SqlCapture` captures the SQL that EF really sends.
+- A test of the room lock holds the lock from another connection (`Database/HeldRoomLock.cs`),
+  waits until the database shows the request waiting for it, and releases it. Never a fixed sleep:
+  the waits poll the database and have a generous timeout only to fail instead of hanging.
 - Pass `TestContext.Current.CancellationToken` to every call that accepts a token.

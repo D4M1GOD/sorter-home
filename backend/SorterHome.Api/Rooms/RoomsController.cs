@@ -2,9 +2,11 @@ using System.Linq.Expressions;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using SorterHome.Api.Validation;
+using SorterHome.Domain.Containers;
 using SorterHome.Domain.Households;
 using SorterHome.Domain.Rooms;
 using SorterHome.Infrastructure.Database;
+using SorterHome.Infrastructure.Rooms;
 
 namespace SorterHome.Api.Rooms;
 
@@ -66,7 +68,11 @@ public sealed class RoomsController(SorterHomeDbContext db, ICurrentHousehold ho
         return CreatedAtAction(nameof(Get), new { id = room.Id }, response);
     }
 
-    /// <summary>Changes the name and the size: always the three fields.</summary>
+    /// <summary>
+    /// Changes the name and the size: always the three fields. The room cannot be smaller than its
+    /// containers (FR-4c). The room row is locked first, so no container is added or moved while
+    /// the rule is checked.
+    /// </summary>
     [HttpPut("{id:guid}")]
     [Consumes("application/json")]
     [ProducesResponseType<RoomResponse>(StatusCodes.Status200OK)]
@@ -77,13 +83,24 @@ public sealed class RoomsController(SorterHomeDbContext db, ICurrentHousehold ho
         UpdateRoomRequest request,
         CancellationToken cancellationToken)
     {
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        await db.LockRoomAsync(id, cancellationToken);
         var room = await db.Rooms.SingleOrDefaultAsync(r => r.Id == id, cancellationToken);
         if (room is null)
         {
             return NotFound();
         }
 
-        var errors = room.Update(request.Name, request.WidthMm, request.DepthMm);
+        // Only what the rule needs: the place of each container, no items.
+        var containers = await db.Containers
+            .Where(container => container.RoomId == id)
+            .Select(container => new ContainerPlacement(
+                container.TypeId,
+                container.XMm,
+                container.YMm,
+                container.Rotation))
+            .ToListAsync(cancellationToken);
+        var errors = room.Update(request.Name, request.WidthMm, request.DepthMm, containers);
         if (errors.Count > 0)
         {
             return this.ValidationProblem(errors);
@@ -95,10 +112,12 @@ public sealed class RoomsController(SorterHomeDbContext db, ICurrentHousehold ho
         }
         catch (DbUpdateConcurrencyException)
         {
-            // The room was deleted after it was read and before it was saved.
+            // The room was deleted after it was read and before it was saved. With the lock this
+            // should not happen, but it stays as a safety net.
             return NotFound();
         }
 
+        await transaction.CommitAsync(cancellationToken);
         var response = await FindResponseAsync(id, cancellationToken);
         return response is null ? NotFound() : response;
     }
