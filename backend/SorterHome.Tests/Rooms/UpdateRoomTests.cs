@@ -1,13 +1,8 @@
 using System.Net;
 using System.Text.Json;
-using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Diagnostics;
-using Microsoft.Extensions.DependencyInjection;
-using Npgsql;
 using SorterHome.Api.Rooms;
 using SorterHome.Domain.Rooms;
-using SorterHome.Infrastructure.Database;
 using SorterHome.Tests.Api;
 using SorterHome.Tests.Database;
 
@@ -177,20 +172,130 @@ public sealed class UpdateRoomTests(PostgresServer server) : IAsyncLifetime
         Assert.Equal(("Garage", 3658), (saved.Name, saved.WidthMm));
     }
 
+    /// <summary>
+    /// Since step 5.4a the PUT locks the room row first, so a DELETE can no longer slip in between
+    /// its read and its save: it waits. The DELETE that arrives first wins and the PUT answers 404.
+    /// </summary>
     [Fact]
-    public async Task Answers_404_when_the_room_is_deleted_between_the_read_and_the_save()
+    public async Task Answers_404_when_the_room_is_deleted_while_it_waits_for_the_lock()
     {
         var room = await SeedRoomAsync();
-        var client = factory
-            .WithWebHostBuilder(builder => builder.ConfigureTestServices(services =>
-                services.ConfigureDbContext<SorterHomeDbContext>(options =>
-                    options.AddInterceptors(new DeleteRoomBeforeSaving(factory.ConnectionString, room.Id)))))
-            .CreateClient();
+        await using var held = await HeldRoomLock.TakeAsync(factory.ConnectionString, room.Id);
 
-        var response = await RoomsApi.PutAsync(client, room.Id, """{"name":"Shed","widthMm":3658,"depthMm":3048}""");
+        var request = RoomsApi.PutAsync(factory.CreateClient(), room.Id, """{"name":"Shed","widthMm":3658,"depthMm":3048}""");
+        await held.WaitUntilSomeoneWaitsAsync(request);
+        Assert.False(request.IsCompleted);
+        await held.ExecuteAsync($"DELETE FROM rooms WHERE id = '{room.Id}'");
+        await held.ReleaseAsync();
+        var response = await request.WaitAsync(HeldRoomLock.Timeout, Token);
 
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
         Assert.False(await RoomsApi.ExistsAsync(factory.ConnectionString, room.Id));
+    }
+
+    [Fact]
+    public async Task Waits_for_the_room_lock_and_then_checks_the_containers_added_meanwhile()
+    {
+        var room = await SeedRoomAsync();
+        await using var held = await HeldRoomLock.TakeAsync(factory.ConnectionString, room.Id);
+
+        var request = RoomsApi.PutAsync(factory.CreateClient(), room.Id, """{"name":"Garage","widthMm":1219,"depthMm":3048}""");
+        await held.WaitUntilSomeoneWaitsAsync(request);
+        Assert.False(request.IsCompleted);
+        // Another request adds a container near the right wall before it releases the lock.
+        await held.ExecuteAsync(
+            $"INSERT INTO containers (id, room_id, type_id, name, x_mm, y_mm, rotation, stack_position) "
+            + $"VALUES ('{Guid.CreateVersion7()}', '{room.Id}', 'tough-box-27-gal', 'Container 1', 2000, 0, 0, 0)");
+        await held.ReleaseAsync();
+        var response = await request.WaitAsync(HeldRoomLock.Timeout, Token);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(
+            new Dictionary<string, string[]> { ["widthMm"] = [Room.WidthTooSmallForContainers] },
+            await RoomsApi.ReadErrorsAsync(response));
+    }
+
+    // A Tough Box is 775 × 521 mm; rotated 90 it is 521 × 775.
+    [Theory]
+    [InlineData(0, 2000 + 775, 1000 + 521)]
+    [InlineData(90, 2000 + 521, 1000 + 775)]
+    public async Task Accepts_a_size_that_touches_the_containers(int rotation, int widthMm, int depthMm)
+    {
+        var room = await SeedRoomWithContainerAsync(2000, 1000, rotation);
+
+        var response = await RoomsApi.PutAsync(
+            factory.CreateClient(),
+            room.Id,
+            $$"""{"name":"Garage","widthMm":{{widthMm}},"depthMm":{{depthMm}}}""");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var saved = await RoomsApi.ReadRoomAsync(response);
+        Assert.Equal((widthMm, depthMm), (saved.WidthMm, saved.DepthMm));
+    }
+
+    [Theory]
+    [InlineData(0, 2000 + 775 - 1, 3048, "widthMm", Room.WidthTooSmallForContainers)]
+    [InlineData(90, 2000 + 521 - 1, 3048, "widthMm", Room.WidthTooSmallForContainers)]
+    [InlineData(0, 3658, 1000 + 521 - 1, "depthMm", Room.DepthTooSmallForContainers)]
+    [InlineData(90, 3658, 1000 + 775 - 1, "depthMm", Room.DepthTooSmallForContainers)]
+    public async Task Rejects_a_size_smaller_than_a_container_and_changes_nothing(
+        int rotation,
+        int widthMm,
+        int depthMm,
+        string field,
+        string message)
+    {
+        var room = await SeedRoomWithContainerAsync(2000, 1000, rotation);
+
+        var response = await RoomsApi.PutAsync(
+            factory.CreateClient(),
+            room.Id,
+            $$"""{"name":"Shed","widthMm":{{widthMm}},"depthMm":{{depthMm}}}""");
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(new Dictionary<string, string[]> { [field] = [message] }, await RoomsApi.ReadErrorsAsync(response));
+        var saved = await RoomsApi.ReadRoomAsync(await factory.CreateClient().GetAsync($"{RoomsApi.Url}/{room.Id}", Token));
+        Assert.Equal(("Garage", 3658, 3048), (saved.Name, saved.WidthMm, saved.DepthMm));
+    }
+
+    [Fact]
+    public async Task Reports_the_width_and_the_depth_together()
+    {
+        var room = await SeedRoomWithContainerAsync(2000, 1000, 0);
+
+        var response = await RoomsApi.PutAsync(factory.CreateClient(), room.Id, """{"name":"Garage","widthMm":1219,"depthMm":1219}""");
+
+        Assert.Equal(
+            new Dictionary<string, string[]>
+            {
+                ["widthMm"] = [Room.WidthTooSmallForContainers],
+                ["depthMm"] = [Room.DepthTooSmallForContainers],
+            },
+            await RoomsApi.ReadErrorsAsync(response));
+    }
+
+    [Fact]
+    public async Task Counts_only_the_containers_of_this_room()
+    {
+        var room = await SeedRoomAsync();
+        var other = TestData.Room();
+        TestData.Container(other).XMm = 2800;
+        await RoomsApi.SeedAsync(factory.ConnectionString, other);
+
+        var response = await RoomsApi.PutAsync(factory.CreateClient(), room.Id, """{"name":"Garage","widthMm":1219,"depthMm":1219}""");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    private async Task<Room> SeedRoomWithContainerAsync(int xMm, int yMm, int rotation)
+    {
+        var room = TestData.Room();
+        var container = TestData.Container(room);
+        container.XMm = xMm;
+        container.YMm = yMm;
+        container.Rotation = rotation;
+        await RoomsApi.SeedAsync(factory.ConnectionString, room);
+        return room;
     }
 
     private async Task<Room> SeedRoomAsync()
@@ -198,25 +303,5 @@ public sealed class UpdateRoomTests(PostgresServer server) : IAsyncLifetime
         var room = TestData.Room();
         await RoomsApi.SeedAsync(factory.ConnectionString, room);
         return room;
-    }
-
-    /// <summary>
-    /// Deletes the room from another connection just before EF saves the change: the same as a
-    /// DELETE that arrives while a PUT is between its read and its save.
-    /// </summary>
-    private sealed class DeleteRoomBeforeSaving(string connectionString, Guid roomId) : SaveChangesInterceptor
-    {
-        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
-            DbContextEventData eventData,
-            InterceptionResult<int> result,
-            CancellationToken cancellationToken = default)
-        {
-            await using var connection = new NpgsqlConnection(connectionString);
-            await connection.OpenAsync(cancellationToken);
-            await using var command = new NpgsqlCommand("DELETE FROM rooms WHERE id = @id", connection);
-            command.Parameters.AddWithValue("id", roomId);
-            await command.ExecuteNonQueryAsync(cancellationToken);
-            return result;
-        }
     }
 }

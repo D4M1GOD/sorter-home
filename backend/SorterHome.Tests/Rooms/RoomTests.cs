@@ -1,3 +1,4 @@
+using SorterHome.Domain.Containers;
 using SorterHome.Domain.Rooms;
 using SorterHome.Domain.Validation;
 
@@ -64,7 +65,7 @@ public sealed class RoomTests
     {
         var room = NewRoom();
 
-        var errors = room.Update(" Shed ", 6096, 1524);
+        var errors = room.Update(" Shed ", 6096, 1524, []);
 
         Assert.Empty(errors);
         Assert.Equal("Shed", room.Name);
@@ -79,7 +80,7 @@ public sealed class RoomTests
     {
         var room = NewRoom();
 
-        Assert.Empty(room.Update("Garage", widthMm, depthMm));
+        Assert.Empty(room.Update("Garage", widthMm, depthMm, []));
         Assert.Equal(widthMm, room.WidthMm);
         Assert.Equal(depthMm, room.DepthMm);
     }
@@ -93,7 +94,7 @@ public sealed class RoomTests
     {
         var room = NewRoom();
 
-        Assert.Equal([new ValidationError(field, message)], room.Update("Garage", widthMm, depthMm));
+        Assert.Equal([new ValidationError(field, message)], room.Update("Garage", widthMm, depthMm, []));
     }
 
     [Theory]
@@ -107,7 +108,8 @@ public sealed class RoomTests
         var errors = room.Update(
             missing == "name" ? null : "Garage",
             missing == "width" ? null : 3658,
-            missing == "depth" ? null : 3048);
+            missing == "depth" ? null : 3048,
+            []);
 
         Assert.Equal([new ValidationError(field, message)], errors);
     }
@@ -117,7 +119,7 @@ public sealed class RoomTests
     {
         var room = NewRoom();
 
-        var errors = room.Update(" ", 1218, null);
+        var errors = room.Update(" ", 1218, null, []);
 
         Assert.Equal(
             [
@@ -133,12 +135,109 @@ public sealed class RoomTests
     {
         var room = NewRoom();
 
-        room.Update("New name", 6096, 30481);
+        room.Update("New name", 6096, 30481, []);
 
         Assert.Equal("Garage", room.Name);
         Assert.Equal(3658, room.WidthMm);
         Assert.Equal(3048, room.DepthMm);
     }
+
+    // A Tough Box is 775 × 521 mm; rotated 90 it is 521 × 775.
+    [Theory]
+    [InlineData(0, 2000 + 775, 3048)]
+    [InlineData(90, 2000 + 521, 3048)]
+    public void Update_accepts_a_room_that_touches_a_container(int rotation, int widthMm, int depthMm)
+    {
+        var room = NewRoom();
+
+        var errors = room.Update("Garage", widthMm, depthMm, [Placement(2000, 0, rotation)]);
+
+        Assert.Empty(errors);
+        Assert.Equal(widthMm, room.WidthMm);
+    }
+
+    [Theory]
+    [InlineData(0, 2000 + 775 - 1)]
+    [InlineData(90, 2000 + 521 - 1)]
+    public void Update_rejects_a_width_smaller_than_a_container(int rotation, int widthMm)
+    {
+        var room = NewRoom();
+
+        var errors = room.Update("Garage", widthMm, 3048, [Placement(2000, 0, rotation)]);
+
+        Assert.Equal([new ValidationError("WidthMm", Room.WidthTooSmallForContainers)], errors);
+        Assert.Equal(3658, room.WidthMm);
+    }
+
+    [Theory]
+    [InlineData(0, 1500 + 521)]
+    [InlineData(90, 1500 + 775)]
+    public void Update_checks_the_depth_with_the_rotation(int rotation, int fittingDepthMm)
+    {
+        var room = NewRoom();
+
+        Assert.Equal(
+            [new ValidationError("DepthMm", Room.DepthTooSmallForContainers)],
+            room.Update("Garage", 3658, fittingDepthMm - 1, [Placement(0, 1500, rotation)]));
+        Assert.Empty(room.Update("Garage", 3658, fittingDepthMm, [Placement(0, 1500, rotation)]));
+    }
+
+    [Fact]
+    public void Update_reports_the_width_and_the_depth_once_each()
+    {
+        var room = NewRoom();
+
+        var errors = room.Update(
+            "Garage",
+            1219,
+            1219,
+            [Placement(2000, 0, 0), Placement(2500, 2000, 0), Placement(0, 2000, 90)]);
+
+        Assert.Equal(
+            [
+                new ValidationError("WidthMm", Room.WidthTooSmallForContainers),
+                new ValidationError("DepthMm", Room.DepthTooSmallForContainers),
+            ],
+            errors);
+    }
+
+    [Fact]
+    public void Update_gives_only_the_range_error_for_a_size_out_of_range()
+    {
+        var room = NewRoom();
+
+        var errors = room.Update("Garage", 1218, 3048, [Placement(2000, 0, 0)]);
+
+        Assert.Equal([new ValidationError("WidthMm", Room.WidthOutOfRange)], errors);
+    }
+
+    [Fact]
+    public void Update_ignores_a_container_of_an_unknown_type()
+    {
+        var room = NewRoom();
+
+        var errors = room.Update("Garage", 1219, 1219, [new ContainerPlacement("crate", 9000, 9000, 0)]);
+
+        Assert.Empty(errors);
+    }
+
+    [Fact]
+    public void Update_does_not_overflow_with_a_huge_position()
+    {
+        var room = NewRoom();
+
+        var errors = room.Update("Garage", 3658, 3048, [Placement(int.MaxValue, int.MaxValue, 0)]);
+
+        Assert.Equal(
+            [
+                new ValidationError("WidthMm", Room.WidthTooSmallForContainers),
+                new ValidationError("DepthMm", Room.DepthTooSmallForContainers),
+            ],
+            errors);
+    }
+
+    private static ContainerPlacement Placement(int xMm, int yMm, int rotation) =>
+        new(ContainerTypes.ToughBox27Gal.Id, xMm, yMm, rotation);
 
     private static Room NewRoom() => Room.Create("Garage", Household).Value!;
 }

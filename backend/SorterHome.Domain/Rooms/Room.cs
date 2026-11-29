@@ -30,6 +30,8 @@ public sealed class Room
     public const string WidthOutOfRange = "Width must be from 1219 to 30480 mm.";
     public const string DepthRequired = "Depth is required.";
     public const string DepthOutOfRange = "Depth must be from 1219 to 30480 mm.";
+    public const string WidthTooSmallForContainers = "Width can't be smaller than the containers inside the room.";
+    public const string DepthTooSmallForContainers = "Depth can't be smaller than the containers inside the room.";
 
     /// <summary>Created by the application, time ordered (UUID version 7).</summary>
     public Guid Id { get; init; } = Guid.CreateVersion7();
@@ -70,16 +72,35 @@ public sealed class Room
     }
 
     /// <summary>
-    /// Changes the name and the size. Returns every rule the input breaks; when there is any,
-    /// nothing changes. The rule that a room cannot be smaller than its containers is not here
-    /// yet (step 5.4).
+    /// Changes the name and the size. <paramref name="containers"/> are the places of every
+    /// container of this room: the room cannot be smaller than them (FR-4c); touching a wall is
+    /// allowed. A container of an unknown type (only possible with data edited by hand) is ignored.
+    /// Returns every rule the input breaks; when there is any, nothing changes.
     /// </summary>
-    public IReadOnlyList<ValidationError> Update(string? name, int? widthMm, int? depthMm)
+    public IReadOnlyList<ValidationError> Update(
+        string? name,
+        int? widthMm,
+        int? depthMm,
+        IEnumerable<ContainerPlacement> containers)
     {
         var errors = new List<ValidationError>();
         var trimmed = CheckName(name, errors);
-        CheckSize(widthMm, nameof(WidthMm), WidthRequired, WidthOutOfRange, errors);
-        CheckSize(depthMm, nameof(DepthMm), DepthRequired, DepthOutOfRange, errors);
+        var widthValid = CheckSize(widthMm, nameof(WidthMm), WidthRequired, WidthOutOfRange, errors);
+        var depthValid = CheckSize(depthMm, nameof(DepthMm), DepthRequired, DepthOutOfRange, errors);
+        if (widthValid || depthValid)
+        {
+            var known = containers.Where(container => container.Footprint is not null).ToList();
+            if (widthValid && known.Any(container => !container.FitsWidth(widthMm!.Value)))
+            {
+                errors.Add(new ValidationError(nameof(WidthMm), WidthTooSmallForContainers));
+            }
+
+            if (depthValid && known.Any(container => !container.FitsDepth(depthMm!.Value)))
+            {
+                errors.Add(new ValidationError(nameof(DepthMm), DepthTooSmallForContainers));
+            }
+        }
+
         if (errors.Count > 0)
         {
             return errors;
@@ -106,7 +127,8 @@ public sealed class Room
         return trimmed;
     }
 
-    private static void CheckSize(
+    /// <summary>Returns whether the size is valid.</summary>
+    private static bool CheckSize(
         int? sizeMm,
         string field,
         string required,
@@ -116,10 +138,15 @@ public sealed class Room
         if (sizeMm is null)
         {
             errors.Add(new ValidationError(field, required));
+            return false;
         }
-        else if (sizeMm < MinSizeMm || sizeMm > MaxSizeMm)
+
+        if (sizeMm < MinSizeMm || sizeMm > MaxSizeMm)
         {
             errors.Add(new ValidationError(field, outOfRange));
+            return false;
         }
+
+        return true;
     }
 }
